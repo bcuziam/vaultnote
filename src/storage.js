@@ -12,6 +12,100 @@ const DB_VERSION = 2; // Incremented for separate image store (image_store)
 const STORE_NAME = 'app_state';
 const IMAGE_STORE = 'image_store';
 const STATE_KEY = 'vaultnote_root_state';
+const GAS_V2_CAPS_KEY = 'vaultnote_gas_v2_caps_v1';
+const GAS_UPLOADED_IMGS_KEY = 'vaultnote_gas_uploaded_imgs_v1';
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`네트워크 응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getGasUrlHashKey(url) {
+  return String(url || '').trim().slice(-24);
+}
+
+function isGasV2Supported(url) {
+  try {
+    const raw = localStorage.getItem(GAS_V2_CAPS_KEY);
+    if (!raw) return false;
+    const map = JSON.parse(raw);
+    return Boolean(map && map[getGasUrlHashKey(url)]);
+  } catch {
+    return false;
+  }
+}
+
+function markGasV2Supported(url, supported) {
+  try {
+    const raw = localStorage.getItem(GAS_V2_CAPS_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[getGasUrlHashKey(url)] = Boolean(supported);
+    localStorage.setItem(GAS_V2_CAPS_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function getUploadedImageSet(url) {
+  try {
+    const raw = localStorage.getItem(GAS_UPLOADED_IMGS_KEY);
+    if (!raw) return new Set();
+    const map = JSON.parse(raw);
+    const arr = map && Array.isArray(map[getGasUrlHashKey(url)]) ? map[getGasUrlHashKey(url)] : [];
+    return new Set(arr);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveUploadedImageSet(url, imgSet) {
+  try {
+    const raw = localStorage.getItem(GAS_UPLOADED_IMGS_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[getGasUrlHashKey(url)] = Array.from(imgSet);
+    localStorage.setItem(GAS_UPLOADED_IMGS_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function buildCloudSyncPayload(state, stripInlineImages = false) {
+  const isoNow = new Date().toISOString();
+  const safeNotes = Array.isArray(state?.notes)
+    ? state.notes.map((n) => {
+        if (!stripInlineImages || !n || !Array.isArray(n.blocks)) return n;
+        let hasStrippable = false;
+        for (const b of n.blocks) {
+          if (b && b.type === 'image' && b.imageId && typeof b.dataUrl === 'string' && b.dataUrl.startsWith('data:')) {
+            hasStrippable = true;
+            break;
+          }
+        }
+        if (!hasStrippable) return n;
+        return {
+          ...n,
+          blocks: n.blocks.map((b) => {
+            if (b && b.type === 'image' && b.imageId && typeof b.dataUrl === 'string' && b.dataUrl.startsWith('data:')) {
+              const { dataUrl, ...rest } = b;
+              return rest;
+            }
+            return b;
+          })
+        };
+      })
+    : [];
+  return {
+    ...state,
+    notes: safeNotes,
+    lastSavedAt: isoNow
+  };
+}
 
 function openDB() {
   return new Promise((resolve, reject) => {
@@ -137,24 +231,32 @@ export const VaultStorage = {
   },
 
   async saveState(state, bumpTimestamp = true) {
-    // 1. Save new or updated images to separate IMAGE_STORE
+    // 1. Save new or updated images to separate IMAGE_STORE and await completion
+    const imageSavePromises = [];
     if (state && Array.isArray(state.notes)) {
       for (const n of state.notes) {
         if (!n.blocks) continue;
         for (const b of n.blocks) {
-          if (b.type === 'image' && b.dataUrl) {
+          if (b.type === 'image' && b.dataUrl && typeof b.dataUrl === 'string' && b.dataUrl.startsWith('data:')) {
             if (!b.imageId) {
               b.imageId = 'img_' + Math.random().toString(36).slice(2, 10);
             }
-            this.saveImage(b.imageId, b.dataUrl);
+            imageSavePromises.push(this.saveImage(b.imageId, b.dataUrl));
           }
         }
       }
     }
+    if (imageSavePromises.length > 0) {
+      await Promise.all(imageSavePromises);
+    }
 
+    const isoNow = new Date().toISOString();
+    const prevSaved = typeof state.lastSavedAt === 'number'
+      ? new Date(state.lastSavedAt).toISOString()
+      : (state.lastSavedAt || isoNow);
     const payload = {
       ...state,
-      lastSavedAt: bumpTimestamp ? new Date().toISOString() : (state.lastSavedAt || new Date().toISOString())
+      lastSavedAt: bumpTimestamp ? isoNow : prevSaved
     };
     try {
       const db = await openDB();
@@ -357,27 +459,112 @@ export const VaultStorage = {
     // A. Permanent Google Apps Script Bridge URL (Never expires, no PC installation required!)
     if (/^https:\/\/script\.google\.com\/macros\/s\//i.test(cleanInput)) {
       if (action === 'save') {
-        const payload = { ...state, lastSavedAt: new Date().toISOString() };
-        const res = await fetch(cleanInput, {
+        let useImageSplit = isGasV2Supported(cleanInput);
+        if (useImageSplit && state && Array.isArray(state.notes)) {
+          const uploadedSet = getUploadedImageSet(cleanInput);
+          const pendingImages = [];
+          for (const n of state.notes) {
+            if (!n || !Array.isArray(n.blocks)) continue;
+            for (const b of n.blocks) {
+              if (b && b.type === 'image' && typeof b.dataUrl === 'string' && b.dataUrl.startsWith('data:')) {
+                if (!b.imageId) {
+                  b.imageId = 'img_' + Math.random().toString(36).slice(2, 10);
+                }
+                if (!uploadedSet.has(b.imageId)) {
+                  pendingImages.push({ imageId: b.imageId, dataUrl: b.dataUrl });
+                }
+              }
+            }
+          }
+
+          for (const img of pendingImages) {
+            const imgRes = await fetchWithTimeout(cleanInput, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'uploadImage',
+                imageId: img.imageId,
+                dataUrl: img.dataUrl
+              }),
+              redirect: 'follow'
+            }, 25000);
+            if (!imgRes.ok) {
+              throw new Error(`구글 드라이브 이미지 업로드 실패 (${imgRes.status})`);
+            }
+            const imgText = await imgRes.text();
+            let imgJson = null;
+            try {
+              imgJson = imgText ? JSON.parse(imgText) : null;
+            } catch {
+              throw new Error('구글 드라이브 이미지 응답 형식이 올바르지 않습니다.');
+            }
+            if (imgJson && imgJson.ok && imgJson.imageUploaded) {
+              uploadedSet.add(img.imageId);
+              saveUploadedImageSet(cleanInput, uploadedSet);
+            } else {
+              // 서버가 구버전(uploadImage 미지원)이면 안전하게 기존 호환 모드로 폴백
+              markGasV2Supported(cleanInput, false);
+              useImageSplit = false;
+              break;
+            }
+          }
+        }
+
+        const payload = buildCloudSyncPayload(state, useImageSplit);
+        const res = await fetchWithTimeout(cleanInput, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify(payload, null, 2),
+          body: JSON.stringify(payload),
           redirect: 'follow'
-        });
+        }, 25000);
         if (!res.ok) {
           throw new Error(`구글 드라이브 자동 저장 실패 (${res.status})`);
         }
-        return await res.json();
+        const rawText = await res.text();
+        if (!rawText || !rawText.trim()) {
+          throw new Error('구글 드라이브 저장 응답이 비어 있습니다.');
+        }
+        let result = null;
+        try {
+          result = JSON.parse(rawText);
+        } catch {
+          throw new Error('구글 드라이브 저장 응답 형식이 올바르지 않습니다.');
+        }
+        if (result && result.ok === false) {
+          throw new Error(result.error || '구글 드라이브 저장이 거부되었습니다.');
+        }
+        if (result && Array.isArray(result.capabilities) && result.capabilities.includes('image_store_v2')) {
+          markGasV2Supported(cleanInput, true);
+        }
+        return result;
       } else {
         const sep = cleanInput.includes('?') ? '&' : '?';
-        const res = await fetch(`${cleanInput}${sep}t=${Date.now()}`, {
+        const res = await fetchWithTimeout(`${cleanInput}${sep}t=${Date.now()}`, {
           method: 'GET',
           redirect: 'follow'
-        });
+        }, 15000);
         if (!res.ok) {
           throw new Error(`구글 드라이브 자동 불러오기 실패 (${res.status})`);
         }
-        const data = await res.json();
+        const rawText = await res.text();
+        if (!rawText || !rawText.trim()) {
+          throw new Error('구글 드라이브 파일이 비어 있습니다(0바이트).');
+        }
+        let data = null;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new Error('구글 드라이브 응답이 정상 JSON이 아닙니다(권한/손상 확인 필요).');
+        }
+        if (data && data.ok === false) {
+          throw new Error(data.error || '구글 드라이브 불러오기 오류');
+        }
+        if (data && Array.isArray(data._gasCapabilities) && data._gasCapabilities.includes('image_store_v2')) {
+          markGasV2Supported(cleanInput, true);
+          delete data._gasCapabilities;
+        } else if (data && Array.isArray(data.capabilities) && data.capabilities.includes('image_store_v2')) {
+          markGasV2Supported(cleanInput, true);
+        }
         if (data && data.empty) return null;
         return data;
       }
@@ -436,5 +623,101 @@ export const VaultStorage = {
       }
       return await upRes.json();
     }
+  },
+
+  /**
+   * Hydrate missing image dataUrls from local image_store first, then Google Drive images/ folder if needed
+   */
+  async hydrateNotesImages(notes, gdriveUrl = '') {
+    if (!Array.isArray(notes) || notes.length === 0) return false;
+    const allLocalImages = await this.getAllImages();
+    const missingMap = new Map(); // imageId -> array of block refs
+    let hydratedAny = false;
+
+    for (const n of notes) {
+      if (!n || !Array.isArray(n.blocks)) continue;
+      for (const b of n.blocks) {
+        if (!b || b.type !== 'image') continue;
+        if (b.imageId && !b.dataUrl) {
+          if (allLocalImages[b.imageId]) {
+            b.dataUrl = allLocalImages[b.imageId];
+            hydratedAny = true;
+          } else {
+            if (!missingMap.has(b.imageId)) missingMap.set(b.imageId, []);
+            missingMap.get(b.imageId).push(b);
+          }
+        }
+      }
+    }
+
+    const cleanUrl = String(gdriveUrl || '').trim();
+    if (missingMap.size > 0 && /^https:\/\/script\.google\.com\/macros\/s\//i.test(cleanUrl)) {
+      const uploadedSet = getUploadedImageSet(cleanUrl);
+      for (const [imageId, blockRefs] of missingMap.entries()) {
+        try {
+          const sep = cleanUrl.includes('?') ? '&' : '?';
+          const res = await fetchWithTimeout(`${cleanUrl}${sep}action=getImage&id=${encodeURIComponent(imageId)}&t=${Date.now()}`, {
+            method: 'GET',
+            redirect: 'follow'
+          }, 15000);
+          if (!res.ok) continue;
+          const raw = await res.text();
+          if (!raw || !raw.trim()) continue;
+          const json = JSON.parse(raw);
+          if (json && json.ok && typeof json.dataUrl === 'string' && json.dataUrl.startsWith('data:')) {
+            await this.saveImage(imageId, json.dataUrl);
+            uploadedSet.add(imageId);
+            for (const b of blockRefs) {
+              b.dataUrl = json.dataUrl;
+            }
+            hydratedAny = true;
+          }
+        } catch {}
+      }
+      saveUploadedImageSet(cleanUrl, uploadedSet);
+    }
+
+    return hydratedAny;
+  },
+
+  /**
+   * Prune unused orphan images from local image_store and optionally move to trash on Google Drive images/
+   */
+  async pruneUnusedImages(activeNotes, gdriveUrl = '') {
+    const referencedIds = new Set();
+    for (const n of activeNotes || []) {
+      if (!n || !Array.isArray(n.blocks)) continue;
+      for (const b of n.blocks) {
+        if (b && b.type === 'image' && b.imageId) {
+          referencedIds.add(b.imageId);
+        }
+      }
+    }
+
+    const allLocalImages = await this.getAllImages();
+    const orphanIds = [];
+    for (const imageId of Object.keys(allLocalImages)) {
+      if (!referencedIds.has(imageId)) {
+        await this.deleteImage(imageId);
+        orphanIds.push(imageId);
+      }
+    }
+
+    const cleanUrl = String(gdriveUrl || '').trim();
+    if (orphanIds.length > 0 && /^https:\/\/script\.google\.com\/macros\/s\//i.test(cleanUrl) && isGasV2Supported(cleanUrl)) {
+      try {
+        await fetchWithTimeout(cleanUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'deleteImages', imageIds: orphanIds }),
+          redirect: 'follow'
+        }, 15000);
+        const uploadedSet = getUploadedImageSet(cleanUrl);
+        for (const id of orphanIds) uploadedSet.delete(id);
+        saveUploadedImageSet(cleanUrl, uploadedSet);
+      } catch {}
+    }
+
+    return orphanIds;
   }
 };

@@ -503,7 +503,11 @@ function hasVaultItemChanges(remoteVaultItems, localVaultItems, remoteDeletedVau
   const lMap = new Map(lItems.map((v) => [v.id, v]));
   for (const rItem of rItems) {
     if (lDel[rItem.id]) continue;
-    if (!lMap.has(rItem.id)) return true;
+    const lItem = lMap.get(rItem.id);
+    if (!lItem) return true;
+    const rTime = new Date(rItem.updatedAt || rItem.createdAt || 0).getTime();
+    const lTime = new Date(lItem.updatedAt || lItem.createdAt || 0).getTime();
+    if (rTime > lTime + 300) return true;
   }
   return false;
 }
@@ -684,10 +688,11 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
     mergedFolders = [{ id: 'f_default', name: '기본 폴더', updatedAt: new Date().toISOString() }];
   }
 
-  // 5. 보안금고 항목(vaultItems) 양방향 안전 병합
+  // 5. 보안금고 항목(vaultItems) 양방향 안전 병합 (updatedAt 우선 LWW)
   const localVaultItems = Array.isArray(state.vaultItems) ? state.vaultItems : [];
   const remoteVaultItems = Array.isArray(remoteState.vaultItems) ? remoteState.vaultItems : [];
   const vaultItemsMap = new Map();
+  const remoteVaultMap = new Map(remoteVaultItems.map((v) => [v.id, v]));
 
   for (const item of localVaultItems) {
     if (!item || !item.id || mergedDeletedVaultItemIds[item.id]) continue;
@@ -700,8 +705,8 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
     if (!existing) {
       vaultItemsMap.set(item.id, item);
     } else {
-      const existingTime = new Date(existing.createdAt || 0).getTime();
-      const itemTime = new Date(item.createdAt || 0).getTime();
+      const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const itemTime = new Date(item.updatedAt || item.createdAt || 0).getTime();
       if (itemTime > existingTime) {
         vaultItemsMap.set(item.id, item);
       }
@@ -709,8 +714,43 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
   }
 
   const mergedVaultItems = Array.from(vaultItemsMap.values()).sort((a, b) => {
-    return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+    return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
   });
+
+  for (const vItem of mergedVaultItems) {
+    const rItem = remoteVaultMap.get(vItem.id);
+    if (!rItem) {
+      localHadNewerChanges = true;
+    } else {
+      const mTime = new Date(vItem.updatedAt || vItem.createdAt || 0).getTime();
+      const rTime = new Date(rItem.updatedAt || rItem.createdAt || 0).getTime();
+      if (mTime > rTime + 300) {
+        localHadNewerChanges = true;
+      }
+    }
+  }
+
+  // 5-B. 임시 메모장(scratchpad) 안전 LWW 병합 (구버전 빈 값 덮어쓰기 방어)
+  const rPadTime = new Date(remoteState.scratchpadUpdatedAt || 0).getTime();
+  const lPadTime = new Date(state.scratchpadUpdatedAt || 0).getTime();
+  let mergedScratchpad = state.scratchpad || '';
+  let mergedScratchpadUpdatedAt = state.scratchpadUpdatedAt || remoteState.scratchpadUpdatedAt || null;
+  if (rPadTime > lPadTime) {
+    mergedScratchpad = remoteState.scratchpad || '';
+    mergedScratchpadUpdatedAt = remoteState.scratchpadUpdatedAt;
+  } else if (lPadTime > rPadTime) {
+    mergedScratchpad = state.scratchpad || '';
+    mergedScratchpadUpdatedAt = state.scratchpadUpdatedAt;
+    if ((state.scratchpad || '') !== (remoteState.scratchpad || '')) {
+      localHadNewerChanges = true;
+    }
+  } else {
+    // 둘 다 타임스탬프가 없는 구버전 상태: 내용이 있는 쪽(로컬 우선) 보존
+    mergedScratchpad = (state.scratchpad || '').trim() ? state.scratchpad : (remoteState.scratchpad || '');
+  }
+
+  // 5-C. 분리 저장된 이미지(imageId) 로컬 캐시 및 구글 드라이브 images/ 폴더 자동 복원
+  await VaultStorage.hydrateNotesImages(mergedNotes, mergedSettings.gdriveToken || '');
 
   const latestMtime = Math.max(
     new Date(remoteState.lastSavedAt || 0).getTime(),
@@ -736,12 +776,18 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
     folders: mergedFolders,
     settings: mergedSettings,
     vaultItems: mergedVaultItems,
+    scratchpad: mergedScratchpad,
+    scratchpadUpdatedAt: mergedScratchpadUpdatedAt,
     deletedNoteIds: mergedDeletedNoteIds,
     deletedVaultItemIds: mergedDeletedVaultItemIds,
     deletedFolderIds: mergedDeletedFolderIds,
     lastSavedAt: new Date(latestMtime).toISOString(),
     orderUpdatedAt: new Date(latestOrderTime || latestMtime).toISOString()
   };
+  const scratchpadEl = document.getElementById('scratchpad-textarea');
+  if (scratchpadEl && document.activeElement !== scratchpadEl) {
+    scratchpadEl.value = state.scratchpad || '';
+  }
   if (prevActiveId && state.notes.some((n) => n.id === prevActiveId && !n.trashed)) {
     activeNoteId = prevActiveId;
   } else {
@@ -754,6 +800,7 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
   }
 
   renderAll(true);
+  consecutiveSyncFailures = 0;
   updateSaveIndicator('cloud', label);
 
   // 로컬에 클라우드보다 더 최신인 노트/변경분이 있거나 정리 대상이 있으면 최신 합본으로 안전 업로드(Push)
@@ -765,9 +812,26 @@ async function applyRemoteSyncedState(remoteState, label = '실시간 동기화�
 }
 
 let hasPendingCloudSync = false;
+let consecutiveSyncFailures = 0;
+let isCloudUploading = false;
+let queuedCloudUpload = false;
 try {
   hasPendingCloudSync = localStorage.getItem('vaultnote_pending_cloud_sync') === '1';
 } catch (_) {}
+
+function reportPullSyncError(err) {
+  if (!navigator.onLine) {
+    updateSaveIndicator('local', '오프라인 저장됨');
+    return;
+  }
+  consecutiveSyncFailures += 1;
+  const reason = (err && err.message) ? err.message : '클라우드 연결 오류';
+  if (consecutiveSyncFailures >= 2 || currentSyncState.status === 'saving') {
+    updateSaveIndicator('error', `동기화 오류: ${reason}`);
+    const badge = document.getElementById('sync-status-badge');
+    if (badge) badge.textContent = '동기화 오류 (확인 필요)';
+  }
+}
 
 async function flushPendingCloudSyncIfAny() {
   if (!hasPendingCloudSync) return false;
@@ -778,14 +842,14 @@ async function flushPendingCloudSyncIfAny() {
 }
 
 async function pullLiveSyncStateIfNewer(isInitial = false) {
-  if (isSyncingLive) return false;
+  if (isSyncingLive || isCloudUploading) return false;
 
   // [무손실 동기화 원칙]: 오프라인 미전송분이 있더라도 구글 최신본을 먼저 내려받아(Pull)
   // 개별 노트 단위로 LWW 대조·병합(Merge)한 후 최신 합본을 업로드(Push)하므로,
   // 원격 데이터를 확인하기 전에 로컬 데이터를 무작정 먼저 올려 덮어쓰는 행위를 원천 차단함.
 
   // 로컬에서 삭제/수정이 발생한 직후 3초간은 아직 업로드 완료되지 않은 과거 클라우드 데이터 수신 차단
-  if (!isInitial && Date.now() - lastLocalMutationTime < 3000) {
+  if (!isInitial && !hasPendingCloudSync && Date.now() - lastLocalMutationTime < 3000) {
     return false;
   }
   isSyncingLive = true;
@@ -795,8 +859,10 @@ async function pullLiveSyncStateIfNewer(isInitial = false) {
     if (gdToken) {
       try {
         const remoteGD = await VaultStorage.syncGoogleDriveAPI(gdToken, state, 'load');
+        consecutiveSyncFailures = 0;
         if (remoteGD === null && isInitial) {
           await VaultStorage.syncGoogleDriveAPI(gdToken, state, 'save');
+          updateSaveIndicator('cloud', '동기화됨');
         } else if (remoteGD && Array.isArray(remoteGD.notes)) {
           const remoteTime = new Date(remoteGD.lastSavedAt || 0).getTime();
           const localTime = new Date(state.lastSavedAt || 0).getTime();
@@ -804,20 +870,29 @@ async function pullLiveSyncStateIfNewer(isInitial = false) {
           const lOrderTime = new Date(state.orderUpdatedAt || 0).getTime();
           const hasUpdates = hasNewerRemoteNotes(remoteGD.notes, state.notes, remoteGD.orderUpdatedAt, state.orderUpdatedAt, remoteGD.deletedNoteIds);
           const hasVaultUpdates = hasVaultItemChanges(remoteGD.vaultItems, state.vaultItems, remoteGD.deletedVaultItemIds, state.deletedVaultItemIds);
-          if (isInitial || remoteTime > localTime + 300 || rOrderTime > lOrderTime + 300 || hasUpdates || hasVaultUpdates) {
+          const hasFolderUpdates = hasFolderChanges(remoteGD.folders, state.folders, remoteGD.deletedFolderIds, state.deletedFolderIds);
+          if (isInitial || hasPendingCloudSync || remoteTime > localTime + 300 || rOrderTime > lOrderTime + 300 || hasUpdates || hasVaultUpdates || hasFolderUpdates) {
             await applyRemoteSyncedState(remoteGD, '동기화됨');
             return true;
           }
+          if (currentSyncState.status !== 'cloud') {
+            updateSaveIndicator('cloud', '동기화됨');
+          }
         }
-      } catch {}
+      } catch (err) {
+        if (isInitial) consecutiveSyncFailures = Math.max(consecutiveSyncFailures, 1);
+        reportPullSyncError(err);
+      }
     }
 
     const odToken = (state.settings.onedriveToken || '').trim();
     if (odToken) {
       try {
         const remoteOD = await VaultStorage.syncOneDriveAPI(odToken, state, 'load');
+        consecutiveSyncFailures = 0;
         if (remoteOD === null && isInitial) {
           await VaultStorage.syncOneDriveAPI(odToken, state, 'save');
+          updateSaveIndicator('cloud', '동기화됨');
         } else if (remoteOD && Array.isArray(remoteOD.notes)) {
           const remoteTime = new Date(remoteOD.lastSavedAt || 0).getTime();
           const localTime = new Date(state.lastSavedAt || 0).getTime();
@@ -825,12 +900,19 @@ async function pullLiveSyncStateIfNewer(isInitial = false) {
           const lOrderTime = new Date(state.orderUpdatedAt || 0).getTime();
           const hasUpdates = hasNewerRemoteNotes(remoteOD.notes, state.notes, remoteOD.orderUpdatedAt, state.orderUpdatedAt, remoteOD.deletedNoteIds);
           const hasVaultUpdates = hasVaultItemChanges(remoteOD.vaultItems, state.vaultItems, remoteOD.deletedVaultItemIds, state.deletedVaultItemIds);
-          if (isInitial || remoteTime > localTime + 300 || rOrderTime > lOrderTime + 300 || hasUpdates || hasVaultUpdates) {
+          const hasFolderUpdates = hasFolderChanges(remoteOD.folders, state.folders, remoteOD.deletedFolderIds, state.deletedFolderIds);
+          if (isInitial || hasPendingCloudSync || remoteTime > localTime + 300 || rOrderTime > lOrderTime + 300 || hasUpdates || hasVaultUpdates || hasFolderUpdates) {
             await applyRemoteSyncedState(remoteOD, '동기화됨');
             return true;
           }
+          if (currentSyncState.status !== 'cloud') {
+            updateSaveIndicator('cloud', '동기화됨');
+          }
         }
-      } catch {}
+      } catch (err) {
+        if (isInitial) consecutiveSyncFailures = Math.max(consecutiveSyncFailures, 1);
+        reportPullSyncError(err);
+      }
     }
 
     // 2. Local PC Bridge Auto-Pull (when running via local server.js)
@@ -864,6 +946,69 @@ async function pullLiveSyncStateIfNewer(isInitial = false) {
   return false;
 }
 
+async function runSerializedCloudUpload() {
+  if (isCloudUploading) {
+    queuedCloudUpload = true;
+    return;
+  }
+  const hasOD = Boolean((state.settings.onedriveToken || '').trim());
+  const hasGD = Boolean((state.settings.gdriveToken || '').trim());
+  if (!hasOD && !hasGD) return;
+
+  isCloudUploading = true;
+  try {
+    do {
+      queuedCloudUpload = false;
+      const cloudPromises = [];
+      if ((state.settings.onedriveToken || '').trim()) {
+        const odPromise = VaultStorage.syncOneDriveAPI(state.settings.onedriveToken, state, 'save')
+          .then(() => {
+            hasPendingCloudSync = false;
+            consecutiveSyncFailures = 0;
+            try { localStorage.removeItem('vaultnote_pending_cloud_sync'); } catch (_) {}
+            updateSaveIndicator('cloud', '동기화됨');
+            const badge = document.getElementById('sync-status-badge');
+            if (badge) badge.textContent = 'OneDrive 연동중';
+          })
+          .catch((err) => {
+            hasPendingCloudSync = true;
+            try { localStorage.setItem('vaultnote_pending_cloud_sync', '1'); } catch (_) {}
+            const reason = (err && err.message) ? err.message : '동기화 실패';
+            updateSaveIndicator(navigator.onLine ? 'error' : 'local', navigator.onLine ? `동기화 실패: ${reason}` : '오프라인 저장됨 (동기화 대기)');
+            const badge = document.getElementById('sync-status-badge');
+            if (badge) badge.textContent = navigator.onLine ? '동기화 오류' : '오프라인 (동기화 대기)';
+          });
+        cloudPromises.push(odPromise);
+      }
+      if ((state.settings.gdriveToken || '').trim()) {
+        const gdPromise = VaultStorage.syncGoogleDriveAPI(state.settings.gdriveToken, state, 'save')
+          .then(() => {
+            hasPendingCloudSync = false;
+            consecutiveSyncFailures = 0;
+            try { localStorage.removeItem('vaultnote_pending_cloud_sync'); } catch (_) {}
+            updateSaveIndicator('cloud', '동기화됨');
+            const badge = document.getElementById('sync-status-badge');
+            if (badge) badge.textContent = 'Google Drive 연동중';
+          })
+          .catch((err) => {
+            hasPendingCloudSync = true;
+            try { localStorage.setItem('vaultnote_pending_cloud_sync', '1'); } catch (_) {}
+            const reason = (err && err.message) ? err.message : '동기화 실패';
+            updateSaveIndicator(navigator.onLine ? 'error' : 'local', navigator.onLine ? `동기화 실패: ${reason}` : '오프라인 저장됨 (동기화 대기)');
+            const badge = document.getElementById('sync-status-badge');
+            if (badge) badge.textContent = navigator.onLine ? '동기화 오류' : '오프라인 (동기화 대기)';
+          });
+        cloudPromises.push(gdPromise);
+      }
+      if (cloudPromises.length > 0) {
+        await Promise.allSettled(cloudPromises);
+      }
+    } while (queuedCloudUpload);
+  } finally {
+    isCloudUploading = false;
+  }
+}
+
 function scheduleSave(triggerCloud = true, immediate = false) {
   lastLocalMutationTime = Date.now();
   if (triggerCloud) updateSaveIndicator('saving', '저장 중...');
@@ -880,48 +1025,10 @@ function scheduleSave(triggerCloud = true, immediate = false) {
 
     if (triggerCloud) {
       await pushLiveSyncState();
-
-      // If OneDrive or Google Drive API Token is saved, automatically upload on every edit
-      const cloudPromises = [];
-      if ((state.settings.onedriveToken || '').trim()) {
-        const odPromise = VaultStorage.syncOneDriveAPI(state.settings.onedriveToken, state, 'save')
-          .then(() => {
-            hasPendingCloudSync = false;
-            try { localStorage.removeItem('vaultnote_pending_cloud_sync'); } catch (_) {}
-            updateSaveIndicator('cloud', '동기화됨');
-            const badge = document.getElementById('sync-status-badge');
-            if (badge) badge.textContent = 'OneDrive 연동중';
-          })
-          .catch(() => {
-            hasPendingCloudSync = true;
-            try { localStorage.setItem('vaultnote_pending_cloud_sync', '1'); } catch (_) {}
-            updateSaveIndicator('error', '동기화 실패 (오프라인 저장됨)');
-            const badge = document.getElementById('sync-status-badge');
-            if (badge) badge.textContent = '오프라인 (동기화 대기)';
-          });
-        cloudPromises.push(odPromise);
-      }
-      if ((state.settings.gdriveToken || '').trim()) {
-        const gdPromise = VaultStorage.syncGoogleDriveAPI(state.settings.gdriveToken, state, 'save')
-          .then(() => {
-            hasPendingCloudSync = false;
-            try { localStorage.removeItem('vaultnote_pending_cloud_sync'); } catch (_) {}
-            updateSaveIndicator('cloud', '동기화됨');
-            const badge = document.getElementById('sync-status-badge');
-            if (badge) badge.textContent = 'Google Drive 연동중';
-          })
-          .catch(() => {
-            hasPendingCloudSync = true;
-            try { localStorage.setItem('vaultnote_pending_cloud_sync', '1'); } catch (_) {}
-            updateSaveIndicator('error', '동기화 실패 (오프라인 저장됨)');
-            const badge = document.getElementById('sync-status-badge');
-            if (badge) badge.textContent = '오프라인 (동기화 대기)';
-          });
-        cloudPromises.push(gdPromise);
-      }
-
-      if (immediate && cloudPromises.length > 0) {
-        await Promise.allSettled(cloudPromises);
+      if (immediate) {
+        await runSerializedCloudUpload();
+      } else {
+        runSerializedCloudUpload();
       }
     }
   };
@@ -1676,6 +1783,7 @@ function createMainNoteItemElement(note, folderMap, query, isTrash) {
     if (!state.deletedNoteIds) state.deletedNoteIds = {};
     state.deletedNoteIds[note.id] = Date.now();
     state.notes = state.notes.filter((n) => n.id !== note.id);
+    VaultStorage.pruneUnusedImages(state.notes, state.settings.gdriveToken || '').catch(() => {});
     if (activeNoteId === note.id) {
       const remaining = getFilteredNotes();
       activeNoteId = remaining[0]?.id || null;
@@ -8984,10 +9092,15 @@ async function initApp() {
   initNavigationHistory();
   bindEvents();
 
+  const hasCloudConfigured = Boolean((state.settings.gdriveToken || '').trim() || (state.settings.onedriveToken || '').trim());
   if (hasPendingCloudSync) {
     updateSaveIndicator('local', '오프라인 저장됨 (동기화 대기)');
+  } else if (hasCloudConfigured && navigator.onLine) {
+    updateSaveIndicator('saving', '동기화 확인 중...');
+  } else if (hasCloudConfigured && !navigator.onLine) {
+    updateSaveIndicator('local', '오프라인 저장됨');
   } else {
-    updateSaveIndicator('cloud', '동기화됨');
+    updateSaveIndicator('local', '로컬 저장됨');
   }
 
   // 기기별 맞춤 메뉴바 초기화 (노트북/PC는 항상 펼침, 스마트폰은 닫힘)
@@ -9116,12 +9229,10 @@ async function initApp() {
       window.addEventListener('online', () => {
         reg.update().catch(() => {});
         showToast('네트워크에 다시 연결되었습니다.');
-        if (hasPendingCloudSync) {
-          scheduleSave(true, true);
-        }
+        // [무손실 동기화 원칙]: 온라인 복구 시 무조건 선 업로드하지 않고 클라우드 최신본을 먼저 내려받아 병합 후 업로드
         setTimeout(() => {
-          pullLiveSyncStateIfNewer(false);
-        }, 800);
+          pullLiveSyncStateIfNewer(true);
+        }, 400);
       });
       setInterval(() => {
         if (navigator.onLine) reg.update().catch(() => {});
@@ -9613,6 +9724,7 @@ function bindEvents() {
       }
     });
     state.notes = state.notes.filter((n) => !n.trashed);
+    VaultStorage.pruneUnusedImages(state.notes, state.settings.gdriveToken || '').catch(() => {});
     activeNoteId = state.notes[0]?.id || null;
     activeViewMode = 'list';
     scheduleSave(true, true);
@@ -10808,6 +10920,7 @@ function triggerPrintActiveNote() {
       if (!state.deletedNoteIds) state.deletedNoteIds = {};
       state.deletedNoteIds[note.id] = Date.now();
       state.notes = state.notes.filter((n) => n.id !== note.id);
+      VaultStorage.pruneUnusedImages(state.notes, state.settings.gdriveToken || '').catch(() => {});
       showToast('영구 삭제되었습니다.');
     } else {
       note.trashed = true;
@@ -10847,7 +10960,8 @@ function triggerPrintActiveNote() {
   });
   document.getElementById('scratchpad-textarea').addEventListener('input', (e) => {
     state.scratchpad = e.target.value;
-    scheduleSave(false);
+    state.scratchpadUpdatedAt = new Date().toISOString();
+    scheduleSave(true);
   });
 
   // Fullscreen Toggle (스마트폰 & 노트북 공용)
@@ -11476,27 +11590,95 @@ function triggerPrintActiveNote() {
 
   document.getElementById('btn-copy-gdrive-script')?.addEventListener('click', async () => {
     const scriptCode = [
-      'function doGet(e) { return handle(e); }',
-      'function doPost(e) { return handle(e); }',
-      'function handle(e) {',
-      '  var folderName = "VaultNote_Sync";',
-      '  var fileName = "vaultnote-sync.vnvault.json";',
-      '  var folders = DriveApp.getFoldersByName(folderName);',
-      '  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);',
-      '  var files = folder.getFilesByName(fileName);',
-      '  var file = files.hasNext() ? files.next() : null;',
-      '  if (e && e.postData && e.postData.contents) {',
-      '    if (file) file.setContent(e.postData.contents);',
-      '    else folder.createFile(fileName, e.postData.contents, MimeType.PLAIN_TEXT);',
-      '    return ContentService.createTextOutput(JSON.stringify({ ok: true, updatedAt: Date.now() })).setMimeType(ContentService.MimeType.JSON);',
+      'function doGet(e) { return handle(e, false); }',
+      'function doPost(e) { return handle(e, true); }',
+      'function jsonOut(obj) {',
+      '  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);',
+      '}',
+      'function getOrCreateFolder(parent, name) {',
+      '  var it = parent ? parent.getFoldersByName(name) : DriveApp.getFoldersByName(name);',
+      '  return it.hasNext() ? it.next() : (parent ? parent.createFolder(name) : DriveApp.createFolder(name));',
+      '}',
+      'function getFileByName(folder, name) {',
+      '  var it = folder.getFilesByName(name);',
+      '  return it.hasNext() ? it.next() : null;',
+      '}',
+      'function handle(e, isPost) {',
+      '  var lock = LockService.getScriptLock();',
+      '  try {',
+      '    if (!lock.tryLock(20000)) return jsonOut({ ok: false, error: "서버 동기화 잠금 대기 시간 초과" });',
+      '    var folder = getOrCreateFolder(null, "VaultNote_Sync");',
+      '    var imgFolder = getOrCreateFolder(folder, "images");',
+      '    var fileName = "vaultnote-sync.vnvault.json";',
+      '    var backupName = "vaultnote-sync.backup.json";',
+      '    var caps = ["image_store_v2"];',
+      '    if (!isPost && e && e.parameter && e.parameter.action === "getImage") {',
+      '      var imgId = String(e.parameter.id || "").replace(/[^a-zA-Z0-9_\\-]/g, "");',
+      '      if (!imgId) return jsonOut({ ok: false, error: "invalid imageId" });',
+      '      var imgFile = getFileByName(imgFolder, imgId + ".txt");',
+      '      if (!imgFile) return jsonOut({ ok: false, notFound: true });',
+      '      return jsonOut({ ok: true, imageId: imgId, dataUrl: imgFile.getBlob().getDataAsString("UTF-8") });',
+      '    }',
+      '    if (isPost && e && e.postData && e.postData.contents) {',
+      '      var raw = e.postData.contents;',
+      '      if (!raw || !raw.trim()) return jsonOut({ ok: false, error: "빈 데이터는 저장할 수 없습니다." });',
+      '      var parsed;',
+      '      try { parsed = JSON.parse(raw); } catch (err) { return jsonOut({ ok: false, error: "손상된 JSON 데이터 거부됨" }); }',
+      '      if (parsed && parsed.action === "uploadImage") {',
+      '        var uId = String(parsed.imageId || "").replace(/[^a-zA-Z0-9_\\-]/g, "");',
+      '        var uData = String(parsed.dataUrl || "");',
+      '        if (!uId || uData.indexOf("data:") !== 0) return jsonOut({ ok: false, error: "유효하지 않은 이미지 데이터" });',
+      '        var exImg = getFileByName(imgFolder, uId + ".txt");',
+      '        if (!exImg) imgFolder.createFile(uId + ".txt", uData, MimeType.PLAIN_TEXT);',
+      '        return jsonOut({ ok: true, imageUploaded: true, imageId: uId, capabilities: caps });',
+      '      }',
+      '      if (parsed && parsed.action === "deleteImages" && Array.isArray(parsed.imageIds)) {',
+      '        var trashed = 0;',
+      '        for (var i = 0; i < parsed.imageIds.length; i++) {',
+      '          var dId = String(parsed.imageIds[i] || "").replace(/[^a-zA-Z0-9_\\-]/g, "");',
+      '          if (!dId) continue;',
+      '          var dFile = getFileByName(imgFolder, dId + ".txt");',
+      '          if (dFile) { dFile.setTrashed(true); trashed++; }',
+      '        }',
+      '        return jsonOut({ ok: true, trashed: trashed, capabilities: caps });',
+      '      }',
+      '      if (!parsed || !Array.isArray(parsed.notes)) {',
+      '        return jsonOut({ ok: false, error: "노트 배열이 없는 비정상 데이터 저장 차단" });',
+      '      }',
+      '      var file = getFileByName(folder, fileName);',
+      '      if (file) {',
+      '        var prevText = file.getBlob().getDataAsString("UTF-8");',
+      '        if (prevText && prevText.trim().length > 20) {',
+      '          var bk = getFileByName(folder, backupName);',
+      '          if (bk) bk.setContent(prevText);',
+      '          else folder.createFile(backupName, prevText, MimeType.PLAIN_TEXT);',
+      '        }',
+      '        file.setContent(raw);',
+      '      } else {',
+      '        folder.createFile(fileName, raw, MimeType.PLAIN_TEXT);',
+      '      }',
+      '      return jsonOut({ ok: true, updatedAt: Date.now(), capabilities: caps });',
+      '    }',
+      '    var readFile = getFileByName(folder, fileName);',
+      '    var content = readFile ? readFile.getBlob().getDataAsString("UTF-8") : "";',
+      '    if (!content || !content.trim()) {',
+      '      var bkFile = getFileByName(folder, backupName);',
+      '      if (bkFile) content = bkFile.getBlob().getDataAsString("UTF-8");',
+      '    }',
+      '    if (!content || !content.trim()) return jsonOut({ ok: true, empty: true, capabilities: caps });',
+      '    var stateObj = JSON.parse(content);',
+      '    stateObj._gasCapabilities = caps;',
+      '    return jsonOut(stateObj);',
+      '  } catch (err) {',
+      '    return jsonOut({ ok: false, error: String(err && err.message ? err.message : err) });',
+      '  } finally {',
+      '    try { lock.releaseLock(); } catch (_) {}',
       '  }',
-      '  if (!file) return ContentService.createTextOutput(JSON.stringify({ ok: true, empty: true })).setMimeType(ContentService.MimeType.JSON);',
-      '  return ContentService.createTextOutput(file.getBlob().getDataAsString("UTF-8")).setMimeType(ContentService.MimeType.JSON);',
       '}'
     ].join('\n');
     try {
       await navigator.clipboard.writeText(scriptCode);
-      showToast('구글 드라이브 자동화 코드가 클립보드에 복사되었습니다!');
+      showToast('구글 드라이브 자동화 코드(v2 안전 보호)가 클립보드에 복사되었습니다!');
     } catch {
       showToast('복사 실패');
     }
@@ -11510,20 +11692,22 @@ function triggerPrintActiveNote() {
     try {
       const remote = await VaultStorage.syncGoogleDriveAPI(token, state, 'load');
       const remoteHasNotes = remote && Array.isArray(remote.notes) && remote.notes.length > 0;
-      if (remoteHasNotes && (isLocalDeviceFreshOrEmpty() || (remote.notes.length > state.notes.length))) {
-        // Safe Pull: New device or device with fewer notes will fetch remote cloud data
+      if (remoteHasNotes) {
+        // 원격 데이터가 있으면 노트 개수와 무관하게 무조건 스마트 양방향 병합 수행 (덮어쓰기 원천 차단)
         remote.settings = { ...(remote.settings || {}), gdriveToken: token };
-        await applyRemoteSyncedState(remote, 'Google Drive에서 불러옴');
-        showToast(`기존 Google Drive의 ${remote.notes.length}개 노트를 안전하게 불러왔습니다!`);
+        await applyRemoteSyncedState(remote, 'Google Drive 스마트 병합됨');
+        showToast(`Google Drive와 안전하게 양방향 병합되었습니다. (전체 ${state.notes.filter((n) => !n.trashed).length}개 노트)`);
       } else {
-        // Initial setup on device with existing notes
-        state.lastSavedAt = Date.now();
+        // Initial setup on empty cloud
+        state.lastSavedAt = new Date().toISOString();
         await VaultStorage.saveState(state);
         await VaultStorage.syncGoogleDriveAPI(token, state, 'save');
+        updateSaveIndicator('cloud', '동기화됨');
         showToast('Google Drive에 동기화 저장 및 자동 동기화 연결 완료');
       }
       refreshOneDriveSyncBadge();
     } catch (err) {
+      updateSaveIndicator('error', `동기화 오류: ${err.message}`);
       showToast(`Google Drive 오류: ${err.message}`);
     }
   };
@@ -11533,14 +11717,22 @@ function triggerPrintActiveNote() {
   document.getElementById('btn-gdrive-push').addEventListener('click', async () => {
     const token = document.getElementById('gdrive-token-input').value.trim();
     if (!token) return showToast('Google Drive 연결 주소(URL) 또는 토큰을 입력하세요.');
+    if (!confirm('현재 기기의 데이터로 Google Drive 파일을 직접 덮어씁니다.\n양쪽 기기의 변경 사항을 안전하게 합치려면 [자동 동기화 연결]을 사용하세요.\n그래도 현재 기기 데이터로 내보내시겠습니까?')) {
+      return;
+    }
     state.settings.gdriveToken = token;
-    state.lastSavedAt = Date.now();
+    state.lastSavedAt = new Date().toISOString();
     await VaultStorage.saveState(state);
     refreshOneDriveSyncBadge();
     try {
       await VaultStorage.syncGoogleDriveAPI(token, state, 'save');
+      hasPendingCloudSync = false;
+      consecutiveSyncFailures = 0;
+      try { localStorage.removeItem('vaultnote_pending_cloud_sync'); } catch (_) {}
+      updateSaveIndicator('cloud', '동기화됨');
       showToast('현재 기기의 노트를 Google Drive로 내보냈습니다.');
     } catch (err) {
+      updateSaveIndicator('error', `동기화 실패: ${err.message}`);
       showToast(err.message);
     }
   });
@@ -11577,12 +11769,33 @@ function triggerPrintActiveNote() {
             await VaultStorage.saveImage(id, url);
           }
         }
-        state = imported;
-        activeNoteId = state.notes[0]?.id || null;
-        await VaultStorage.saveState(state);
+        const prevGdriveToken = state.settings?.gdriveToken || '';
+        const prevOnedriveToken = state.settings?.onedriveToken || '';
+        const prevGeminiKey = state.settings?.geminiApiKey || '';
+        state = {
+          ...createInitialState(),
+          ...imported,
+          settings: {
+            ...createInitialState().settings,
+            ...(imported.settings || {}),
+            gdriveToken: imported.settings?.gdriveToken || prevGdriveToken,
+            onedriveToken: imported.settings?.onedriveToken || prevOnedriveToken,
+            geminiApiKey: imported.settings?.geminiApiKey || prevGeminiKey
+          }
+        };
+        await VaultStorage.hydrateNotesImages(state.notes, state.settings.gdriveToken || '');
+        activeNoteId = state.notes.find((n) => !n.trashed)?.id || null;
+        lastLocalMutationTime = Date.now();
+        await VaultStorage.saveState(state, true);
         renderAll();
         document.getElementById('cloud-sync-modal').classList.add('hidden');
-        showToast('성공적으로 복원되었습니다.');
+        const hasCloud = Boolean((state.settings.gdriveToken || '').trim() || (state.settings.onedriveToken || '').trim());
+        if (hasCloud && confirm('복원된 데이터를 연결된 클라우드(Google Drive 등)에도 바로 반영하시겠습니까?\n[취소]를 누르면 현재 기기에만 유지되며 다음 동기화 시 클라우드 최신본과 병합됩니다.')) {
+          scheduleSave(true, true);
+          showToast('성공적으로 복원되어 클라우드에 반영 중입니다.');
+        } else {
+          showToast('성공적으로 복원되었습니다.');
+        }
       }
     } catch (err) {
       showToast(`파일 오류: ${err.message}`);
@@ -12746,10 +12959,23 @@ function renderGlobalSearchResults() {
 }
 
 async function exportVaultJsonFile() {
-  const images = await VaultStorage.getAllImages();
+  const allImages = await VaultStorage.getAllImages();
+  const activeImageIds = new Set();
+  for (const n of state.notes || []) {
+    if (!n || !Array.isArray(n.blocks)) continue;
+    for (const b of n.blocks) {
+      if (b && b.type === 'image' && b.imageId) {
+        activeImageIds.add(b.imageId);
+      }
+    }
+  }
+  const filteredImages = {};
+  for (const id of activeImageIds) {
+    if (allImages[id]) filteredImages[id] = allImages[id];
+  }
   const exportPayload = {
     ...state,
-    _images: images
+    _images: filteredImages
   };
   const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json;charset=utf-8' });
   const a = document.createElement('a');
