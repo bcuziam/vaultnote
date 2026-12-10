@@ -815,6 +815,15 @@ let hasPendingCloudSync = false;
 let consecutiveSyncFailures = 0;
 let isCloudUploading = false;
 let queuedCloudUpload = false;
+let pruneImagesDebounceTimer = null;
+
+function schedulePruneUnusedImages(delayMs = 10000) {
+  clearTimeout(pruneImagesDebounceTimer);
+  pruneImagesDebounceTimer = setTimeout(() => {
+    pruneImagesDebounceTimer = null;
+    VaultStorage.pruneUnusedImages(state.notes, state.settings.gdriveToken || '').catch(() => {});
+  }, delayMs);
+}
 try {
   hasPendingCloudSync = localStorage.getItem('vaultnote_pending_cloud_sync') === '1';
 } catch (_) {}
@@ -2481,6 +2490,7 @@ function deleteSelectedBlocks() {
   if (!note || !blocks) return;
 
   const count = selectedBlockIds.size;
+  const hadDeletedImage = blocks.some((b) => selectedBlockIds.has(b.id) && b.type === 'image');
   recordPreActionSnapshot();
 
   const remaining = blocks.filter((b) => !selectedBlockIds.has(b.id));
@@ -2493,6 +2503,7 @@ function deleteSelectedBlocks() {
 
   clearBlockSelection();
   touchNote(note, blocks);
+  if (hadDeletedImage) schedulePruneUnusedImages();
   renderActiveNoteEditor();
   showToast(`${count}개 줄이 삭제되었습니다. (되돌리기: ↩ 또는 Ctrl+Z)`);
 }
@@ -3277,6 +3288,7 @@ function renderBlocksList(note, blocks) {
         blocks.splice(idx, 1);
         if (blocks.length === 0) blocks.push({ id: uid('b'), type: 'p', text: '' });
         touchNote(note, blocks);
+        schedulePruneUnusedImages();
         renderActiveNoteEditor();
       });
 
@@ -3329,6 +3341,7 @@ function renderBlocksList(note, blocks) {
           blocks.splice(idx, 1);
           if (blocks.length === 0) blocks.push({ id: uid('b'), type: 'p', text: '' });
           touchNote(note, blocks);
+          schedulePruneUnusedImages();
           renderActiveNoteEditor();
         }
       });
@@ -3857,6 +3870,7 @@ function renderBlocksList(note, blocks) {
         blocks.splice(idx, 1);
         if (blocks.length === 0) blocks.push({ id: uid('b'), type: 'p', text: '' });
         touchNote(note, blocks);
+        schedulePruneUnusedImages();
         renderActiveNoteEditor();
       });
     } else {
@@ -4787,8 +4801,9 @@ function executeBlockAction(blockId, action) {
     blocks[idx + 1] = blocks[idx];
     blocks[idx] = tmp;
   } else if (action === 'delete') {
-    blocks.splice(idx, 1);
+    const removed = blocks.splice(idx, 1)[0];
     if (blocks.length === 0) blocks.push({ id: uid('b'), type: 'p', text: '' });
+    if (removed && removed.type === 'image') schedulePruneUnusedImages();
   }
 
   touchNote(note, blocks);
@@ -11611,7 +11626,7 @@ function triggerPrintActiveNote() {
       '    var imgFolder = getOrCreateFolder(folder, "images");',
       '    var fileName = "vaultnote-sync.vnvault.json";',
       '    var backupName = "vaultnote-sync.backup.json";',
-      '    var caps = ["image_store_v2"];',
+      '    var caps = ["image_store_v2", "gzip_v1"];',
       '    if (!isPost && e && e.parameter && e.parameter.action === "getImage") {',
       '      var imgId = String(e.parameter.id || "").replace(/[^a-zA-Z0-9_\\-]/g, "");',
       '      if (!imgId) return jsonOut({ ok: false, error: "invalid imageId" });',
@@ -11642,7 +11657,18 @@ function triggerPrintActiveNote() {
       '        }',
       '        return jsonOut({ ok: true, trashed: trashed, capabilities: caps });',
       '      }',
-      '      if (!parsed || !Array.isArray(parsed.notes)) {',
+      '      var stateToValidate = parsed;',
+      '      if (parsed && parsed._vnGzipV1 === true && typeof parsed.data === "string") {',
+      '        try {',
+      '          var gzBytes = Utilities.base64Decode(parsed.data);',
+      '          var gzBlob = Utilities.newBlob(gzBytes, "application/x-gzip");',
+      '          var unzipped = Utilities.ungzip(gzBlob).getDataAsString("UTF-8");',
+      '          stateToValidate = JSON.parse(unzipped);',
+      '        } catch (gzErr) {',
+      '          return jsonOut({ ok: false, error: "손상된 gzip 압축 데이터 거부됨" });',
+      '        }',
+      '      }',
+      '      if (!stateToValidate || !Array.isArray(stateToValidate.notes)) {',
       '        return jsonOut({ ok: false, error: "노트 배열이 없는 비정상 데이터 저장 차단" });',
       '      }',
       '      var file = getFileByName(folder, fileName);',
@@ -11661,12 +11687,18 @@ function triggerPrintActiveNote() {
       '    }',
       '    var readFile = getFileByName(folder, fileName);',
       '    var content = readFile ? readFile.getBlob().getDataAsString("UTF-8") : "";',
-      '    if (!content || !content.trim()) {',
-      '      var bkFile = getFileByName(folder, backupName);',
-      '      if (bkFile) content = bkFile.getBlob().getDataAsString("UTF-8");',
+      '    var stateObj = null;',
+      '    if (content && content.trim()) {',
+      '      try { stateObj = JSON.parse(content); } catch (_) { stateObj = null; }',
       '    }',
-      '    if (!content || !content.trim()) return jsonOut({ ok: true, empty: true, capabilities: caps });',
-      '    var stateObj = JSON.parse(content);',
+      '    if (!stateObj) {',
+      '      var bkFile = getFileByName(folder, backupName);',
+      '      var bkContent = bkFile ? bkFile.getBlob().getDataAsString("UTF-8") : "";',
+      '      if (bkContent && bkContent.trim()) {',
+      '        try { stateObj = JSON.parse(bkContent); } catch (_) { stateObj = null; }',
+      '      }',
+      '    }',
+      '    if (!stateObj) return jsonOut({ ok: true, empty: true, capabilities: caps });',
       '    stateObj._gasCapabilities = caps;',
       '    return jsonOut(stateObj);',
       '  } catch (err) {',
@@ -11762,7 +11794,7 @@ function triggerPrintActiveNote() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const imported = JSON.parse(await file.text());
+      const imported = await VaultStorage.parseBackupFileText(await file.text());
       if (imported && Array.isArray(imported.notes)) {
         if (imported._images) {
           for (const [id, url] of Object.entries(imported._images)) {

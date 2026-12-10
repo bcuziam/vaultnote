@@ -14,6 +14,48 @@ const IMAGE_STORE = 'image_store';
 const STATE_KEY = 'vaultnote_root_state';
 const GAS_V2_CAPS_KEY = 'vaultnote_gas_v2_caps_v1';
 const GAS_UPLOADED_IMGS_KEY = 'vaultnote_gas_uploaded_imgs_v1';
+const GZIP_THRESHOLD_CHARS = 4 * 1024 * 1024; // 4MB 이상 텍스트 시 자동 gzip 압축 전환
+
+function supportsGzipStreams() {
+  return typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+}
+
+async function gzipStringToBase64(str) {
+  const stream = new Blob([str]).stream().pipeThrough(new CompressionStream('gzip'));
+  const ab = await new Response(stream).arrayBuffer();
+  const bytes = new Uint8Array(ab);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function gunzipBase64ToString(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return await new Response(stream).text();
+}
+
+async function decodeAdaptiveCloudData(parsed) {
+  if (parsed && parsed._vnGzipV1 === true && typeof parsed.data === 'string') {
+    if (!supportsGzipStreams()) {
+      throw new Error('이 브라우저는 gzip 압축 해제를 지원하지 않습니다. 최신 브라우저를 사용해 주세요.');
+    }
+    const jsonStr = await gunzipBase64ToString(parsed.data);
+    const decoded = JSON.parse(jsonStr);
+    if (Array.isArray(parsed._gasCapabilities)) {
+      decoded._gasCapabilities = parsed._gasCapabilities;
+    }
+    return decoded;
+  }
+  return parsed;
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
@@ -511,10 +553,20 @@ export const VaultStorage = {
         }
 
         const payload = buildCloudSyncPayload(state, useImageSplit);
+        const rawJsonStr = JSON.stringify(payload);
+        let requestBody = rawJsonStr;
+        if (useImageSplit && supportsGzipStreams() && rawJsonStr.length >= GZIP_THRESHOLD_CHARS) {
+          try {
+            const compressedB64 = await gzipStringToBase64(rawJsonStr);
+            requestBody = JSON.stringify({ _vnGzipV1: true, data: compressedB64 });
+          } catch {
+            requestBody = rawJsonStr;
+          }
+        }
         const res = await fetchWithTimeout(cleanInput, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify(payload),
+          body: requestBody,
           redirect: 'follow'
         }, 25000);
         if (!res.ok) {
@@ -559,6 +611,7 @@ export const VaultStorage = {
         if (data && data.ok === false) {
           throw new Error(data.error || '구글 드라이브 불러오기 오류');
         }
+        data = await decodeAdaptiveCloudData(data);
         if (data && Array.isArray(data._gasCapabilities) && data._gasCapabilities.includes('image_store_v2')) {
           markGasV2Supported(cleanInput, true);
           delete data._gasCapabilities;
@@ -719,5 +772,13 @@ export const VaultStorage = {
     }
 
     return orphanIds;
+  },
+
+  /**
+   * Parse imported .json backup file (supports both plain JSON and _vnGzipV1 compressed format)
+   */
+  async parseBackupFileText(rawText) {
+    const parsed = JSON.parse(rawText);
+    return await decodeAdaptiveCloudData(parsed);
   }
 };

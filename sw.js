@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vaultnote-v164';
+const CACHE_NAME = 'vaultnote-v165';
 const ASSETS = [
   './',
   './index.html',
