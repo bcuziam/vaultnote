@@ -8,7 +8,9 @@
   --bg-hover: #efefef;
   --bg-active: #e6e6e3;
   --bg-input: #ffffff;
+  --bg-callout: #e5e5e2;
   --border: #e6e6e4;
+  --border-callout: #c8c8c2;
   --border-strong: #d0d0cc;
   --text-main: #1d1d1b;
   --text-secondary: #52524e;
@@ -26,7 +28,9 @@
   --bg-hover: #2c2c2c;
   --bg-active: #343434;
   --bg-input: #222222;
+  --bg-callout: #30302e;
   --border: #2e2e2e;
+  --border-callout: #4c4c48;
   --border-strong: #404040;
   --text-main: #ededec;
   --text-secondary: #b5b5b3;
@@ -2307,8 +2311,8 @@ select:focus {
 }
 
 .block-body > .block-callout {
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border);
+  background: var(--bg-callout, #e5e5e2);
+  border: 1px solid var(--border-callout, #c8c8c2);
   padding: 12px 14px;
   border-radius: 6px;
   margin: 4px 0;
