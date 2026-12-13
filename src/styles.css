@@ -2306,11 +2306,11 @@ select:focus {
   opacity: 0.9;
 }
 
-.block-callout {
+.block-body > .block-callout {
   background: var(--bg-sidebar);
-  border-left: 3px solid var(--text-secondary);
-  padding: 10px 14px;
-  border-radius: 4px;
+  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 6px;
   margin: 4px 0;
 }
 
